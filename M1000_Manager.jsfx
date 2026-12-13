@@ -1,0 +1,1329 @@
+desc:M1000 Manager - Oberheim Matrix-1000 Editor
+tags:MIDI editor Oberheim Matrix-1000
+// version: 0.9
+//author: JSFX port of M1000 Manager by LinuxTECH.NET
+// Original M1000 Manager (C) 2014-2025 LinuxTECH.NET, all rights reserved.
+// This independent JSFX reimplementation is provided for personal use with
+// the original author's editor as a reference. Oberheim is a registered
+// trademark of Marion Systems, LLC. Not affiliated with Oberheim or LinuxTECH.NET.
+// The Matrix-1000 SysEx protocol and UI layout follow m1000_manager.pl.
+
+in_pin:none
+out_pin:none
+options:want_all_kb
+options:gfx_hz=60
+options:gmem=M1000_Manager_Bridge
+
+slider1:1<1,16,1>-MIDI Channel
+slider2:0<0,127,1>-Unison Detune (CC94)
+slider3:0<0,199,1>-Store Slot
+slider4:1<0,1,1{Manual dump,Auto-send}>-Auto-send on load
+slider5:0<0,1000000,1>-State Revision
+
+@init
+ext_noinit=1;
+gfx_clear=0;
+gfx_ext_retina=1;
+// local memory map (keep SER_* constants in sync with @serialize below)
+pdata=100000;      // 134 patch values
+dirty=100200;      // 110 flags, indexed by MIDI parameter
+param_pid=100400;  // 110 pdata indices, indexed by MIDI parameter
+syxbuf=100600;     // outgoing SysEx (512)
+filebuf=101200;    // single-patch dump for the Lua bridge (512)
+tmpdata=101800;    // decoded patch staging (134)
+bridgebuf=102000;  // SysEx received through gmem (512)
+rcvbuf=103000;     // MIDI receive buffer (4096)
+evtbuf=107200;     // note/CC event queue (256)
+keychar=108000;
+keynote=108100;
+note_playing=108200;
+note_state=108300;
+note_latch=108400;  // control-key alias suppression (15)
+dropbuf=109000;    // drag-and-drop file bytes (8192)
+dropraw=118000;    // drag-and-drop file raw items (2048 floats)
+
+// serialized / host state (do not clear ser_loaded/ser_magic/patch_ready here:
+// @serialize may run before @init when a project or preset state is loaded)
+inited=0;
+init_done=0;
+
+// runtime state
+active_id=-1;
+active_kind=0;
+active_pid=0;
+active_param=0;
+active_x=0;
+active_y=0;
+active_w=1;
+active_h=1;
+active_pmin=0;
+active_pmax=1;
+last_mouse_btn=0;
+mouse_click=0;
+mouse_release=0;
+mouse_btn=0;
+mouse_wheel_delta=0;
+click_used=0;
+dirty_pending=0;
+dirty_mark_time=0;
+dirty_scan=0;
+last_syx=-1;
+want_dump=0;
+want_request=0;
+want_store=0;
+want_store_slot=0;
+cc94_pending=0;
+read_waiting=0;
+read_start=0;
+status_code=0;
+status_a=0;
+invalid_src_count=0;
+status_b=0;
+status_time=0;
+autodump_pending=0;
+need_default=0;
+load_pending=0;
+load_from_file=0;
+name_edit=0;
+confirm_action=0;
+bridge_active=0;
+bridge_seq=1;
+bridge_ready=0;
+bridge_len=0;
+bridge_cmd_time=0;
+bridge_lua_seen=0;
+bridge_seen_time=0;
+drop_ready=0;
+drop_len=0;
+evt_head=0;
+evt_tail=0;
+gfx_heartbeat=0;
+test_note_on=0;
+panic=0;
+sc=1;
+ox=0;
+oy=0;
+mx=0;
+my=0;
+
+function init_patch() (
+  mem_set_values(pdata+0,66,78,75,48,58,32,48,48,0,0,31,31,3,2,0,31,24,3,1,2);
+  mem_set_values(pdata+20,31,0,0,2,0,0,55,0,0,2,0,63,0,0,0,40,0,0,0,0);
+  mem_set_values(pdata+40,9,0,30,0,0,0,0,9,0,0,0,0,10,50,10,40,0,0,0,0);
+  mem_set_values(pdata+60,0,10,50,10,40,0,0,0,0,0,20,0,20,40,0,0,9,0,15,31);
+  mem_set_values(pdata+80,47,63,0,0,0,0,0,0,0,0,42,0,0,63,63,63,63,63,63,0);
+  mem_set_values(pdata+100,0,0,0,0,17,0,16,17,0,21,11,0,9,20,0,8,0,0,0,0);
+  mem_set_values(pdata+120,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+  patch_nr=0;
+  patch_bank=0;
+);
+
+function init_tables() local(i) (
+  mem_set_values(param_pid+0,9,86,25,11,87,10,13,12,21,22,14,88,19,16,89,15,18,17,23,24);
+  mem_set_values(param_pid+20,20,26,90,91,27,28,29,31,92,93,30,100,101,76,77,78,79,80,81,-1);
+  mem_set_values(param_pid+40,82,83,84,85,32,99,33,34,8,-1,50,51,52,53,54,55,94,49,57,56);
+  mem_set_values(param_pid+60,59,60,61,62,63,64,95,58,66,65,68,69,70,71,72,73,96,67,75,74);
+  mem_set_values(param_pid+80,35,102,38,39,41,97,36,37,40,-1,42,103,45,46,48,98,43,44,47,-1);
+  mem_set_values(param_pid+100,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1);
+  strcpy(0,"00: Unused");
+  strcpy(1,"01: Envelope 1");
+  strcpy(2,"02: Envelope 2");
+  strcpy(3,"03: Envelope 3");
+  strcpy(4,"04: LFO 1");
+  strcpy(5,"05: LFO 2");
+  strcpy(6,"06: Vibrato");
+  strcpy(7,"07: Ramp 1");
+  strcpy(8,"08: Ramp 2");
+  strcpy(9,"09: Keyboard");
+  strcpy(10,"10: Portamento");
+  strcpy(11,"11: Tracking Gen.");
+  strcpy(12,"12: Keyboard Gate");
+  strcpy(13,"13: Velocity");
+  strcpy(14,"14: Release Vel.");
+  strcpy(15,"15: AfterTouch");
+  strcpy(16,"16: Pedal 1");
+  strcpy(17,"17: Pedal 2");
+  strcpy(18,"18: Lever 1");
+  strcpy(19,"19: Lever 2");
+  strcpy(20,"20: Lever 3");
+  // Dedicated slots for matrix/sample sources. Codes 21-31 are undefined in
+  // the Matrix-1000 manual but occur in factory and converted patches; show
+  // them instead of silently turning them into "Unused". Slots 100-193 are
+  // already used by the other drop-down tables, so use 200+ here.
+  strcpy(200,"00: Unused");
+  strcpy(201,"01: Envelope 1");
+  strcpy(202,"02: Envelope 2");
+  strcpy(203,"03: Envelope 3");
+  strcpy(204,"04: LFO 1");
+  strcpy(205,"05: LFO 2");
+  strcpy(206,"06: Vibrato");
+  strcpy(207,"07: Ramp 1");
+  strcpy(208,"08: Ramp 2");
+  strcpy(209,"09: Keyboard");
+  strcpy(210,"10: Portamento");
+  strcpy(211,"11: Tracking Gen.");
+  strcpy(212,"12: Keyboard Gate");
+  strcpy(213,"13: Velocity");
+  strcpy(214,"14: Release Vel.");
+  strcpy(215,"15: AfterTouch");
+  strcpy(216,"16: Pedal 1");
+  strcpy(217,"17: Pedal 2");
+  strcpy(218,"18: Lever 1");
+  strcpy(219,"19: Lever 2");
+  strcpy(220,"20: Lever 3");
+  strcpy(221,"21: Invalid");
+  strcpy(222,"22: Invalid");
+  strcpy(223,"23: Invalid");
+  strcpy(224,"24: Invalid");
+  strcpy(225,"25: Invalid");
+  strcpy(226,"26: Invalid");
+  strcpy(227,"27: Invalid");
+  strcpy(228,"28: Invalid");
+  strcpy(229,"29: Invalid");
+  strcpy(230,"30: Invalid");
+  strcpy(231,"31: Invalid");
+  strcpy(30,"00: Unused");
+  strcpy(31,"01: DCO1 Frequency");
+  strcpy(32,"02: DCO1 Pulse Width");
+  strcpy(33,"03: DCO1 Wave Shape");
+  strcpy(34,"04: DCO2 Frequency");
+  strcpy(35,"05: DCO2 Pulse Width");
+  strcpy(36,"06: DCO2 Wave Shape");
+  strcpy(37,"07: DCO 1/2 Mix");
+  strcpy(38,"08: VCF FM Amount");
+  strcpy(39,"09: VCF Cutoff Freq");
+  strcpy(40,"10: VCF Resonance");
+  strcpy(41,"11: VCA1 Level");
+  strcpy(42,"12: VCA2 Level");
+  strcpy(43,"13: Env1 Delay");
+  strcpy(44,"14: Env1 Attack");
+  strcpy(45,"15: Env1 Decay");
+  strcpy(46,"16: Env1 Release");
+  strcpy(47,"17: Env1 Amplitude");
+  strcpy(48,"18: Env2 Delay");
+  strcpy(49,"19: Env2 Attack");
+  strcpy(50,"20: Env2 Decay");
+  strcpy(51,"21: Env2 Release");
+  strcpy(52,"22: Env2 Amplitude");
+  strcpy(53,"23: Env3 Delay");
+  strcpy(54,"24: Env3 Attack");
+  strcpy(55,"25: Env3 Decay");
+  strcpy(56,"26: Env3 Release");
+  strcpy(57,"27: Env3 Amplitude");
+  strcpy(58,"28: LFO1 Speed");
+  strcpy(59,"29: LFO1 Amplitude");
+  strcpy(60,"30: LFO2 Speed");
+  strcpy(61,"31: LFO2 Amplitude");
+  strcpy(62,"32: Portamento Rate");
+  strcpy(70,"00: Keyb Single Trigger");
+  strcpy(71,"01: Keyb Single Trigger Reset");
+  strcpy(72,"02: Keyb Multiple Trigger");
+  strcpy(73,"03: Keyb Multiple Trigger Reset");
+  strcpy(74,"04: Ext Single Trigger");
+  strcpy(75,"05: Ext Single Trigger Reset");
+  strcpy(76,"06: Ext Multiple Trigger");
+  strcpy(77,"07: Ext Multiple Trigger Reset");
+  strcpy(80,"off");
+  strcpy(81,"pulse");
+  strcpy(82,"wave");
+  strcpy(83,"both");
+  strcpy(90,"off");
+  strcpy(91,"pulse");
+  strcpy(92,"wave");
+  strcpy(93,"both");
+  strcpy(94,"noise");
+  strcpy(100,"off");
+  strcpy(101,"p.bend");
+  strcpy(102,"vibrato");
+  strcpy(103,"both");
+  strcpy(110,"none");
+  strcpy(111,"portam.");
+  strcpy(112,"kb.track");
+  strcpy(120,"off");
+  strcpy(121,"soft");
+  strcpy(122,"medium");
+  strcpy(123,"hard");
+  strcpy(130,"single");
+  strcpy(131,"multi");
+  strcpy(132,"external");
+  strcpy(133,"gated ext");
+  strcpy(140,"linear");
+  strcpy(141,"constant");
+  strcpy(142,"exponential");
+  strcpy(150,"reassign");
+  strcpy(151,"rotate");
+  strcpy(152,"unison");
+  strcpy(153,"reas+rob");
+  strcpy(160,"normal");
+  strcpy(161,"DADR");
+  strcpy(162,"freerun");
+  strcpy(163,"both");
+  strcpy(170,"off");
+  strcpy(171,"G-LFO 1");
+  strcpy(172,"LFO 1");
+  strcpy(180,"tri");
+  strcpy(181,"up saw");
+  strcpy(182,"down saw");
+  strcpy(183,"square");
+  strcpy(184,"RND");
+  strcpy(185,"noise");
+  strcpy(186,"S&H");
+  strcpy(190,"off");
+  strcpy(191,"single");
+  strcpy(192,"multi");
+  strcpy(193,"pedal 2");
+  mem_set_values(keychar,'z','w','y','s','x','d','c','v','g','b','h','n','j','m',',');
+  mem_set_values(keynote,0,0,0,1,2,3,4,5,6,7,8,9,10,11,11);
+  i=0; loop(15,note_state[i]=0; note_playing[i]=0; note_latch[i]=0; i+=1;);
+);
+
+inited ? 0 : ( init_tables(); inited=1; );
+init_done ? 0 : (
+  init_done=1;
+  (ser_loaded || patch_ready) ? 0 : (
+    init_patch();
+    patch_nr=0; patch_bank=0; ui_tab=0; octave=60; velocity=120; last_detune=slider2;
+  );
+  patch_ready=1;
+);
+
+function set_status(code,a,b) (
+  status_code=code; status_a=a; status_b=b; status_time=time_precise();
+);
+
+function setcol(r,g,b) (
+  gfx_r=r/255; gfx_g=g/255; gfx_b=b/255; gfx_a=1;
+);
+function px(x) ( ox+x*sc; );
+function py(y) ( oy+y*sc; );
+function ps(v) ( v*sc; );
+function mouse_in(x,y,w,h) ( mx>=x && mx<x+w && my>=y && my<y+h );
+function font(sz,bold) local(sz2) (
+  // Typography-only scale-up: keep all layout coordinates unchanged.
+  sz2=sz<=9 ? sz+3 : (sz<=11 ? 12 : sz);
+  bold ? gfx_setfont(1,"Sans",max(6,(sz2*sc)|0),'b') : gfx_setfont(1,"Sans",max(6,(sz2*sc)|0));
+);
+function text(x,y,s) ( gfx_x=px(x); gfx_y=py(y); gfx_drawstr(s); );
+function textc(x,y,w,s) local(tw,th) ( gfx_measurestr(s,tw,th); gfx_x=px(x+(w-tw/sc)*0.5); gfx_y=py(y); gfx_drawstr(s); );
+function hit(x,y,w,h) ( mouse_click && !click_used && mouse_in(x,y,w,h) ? ( click_used=1; 1; ) : 0; );
+function touch_state() ( dirty_pending=1; dirty_mark_time=time_precise(); );
+function queue_param(param) ( param>=0 && param<110 ? ( dirty[param]=1; ); );
+
+function panel(x,y,w,h,title,cr,cg,cb) (
+  setcol(60,60,60); gfx_rect(px(x),py(y),ps(w),ps(h));
+  setcol(cr,cg,cb); gfx_rect(px(x),py(y),ps(w),ps(20));
+  setcol(35,35,35); gfx_rect(px(x),py(y+h-1),ps(w),ps(1));
+  font(8,1); setcol(245,245,245); textc(x,y+5,w,title);
+);
+
+function button(x,y,w,h,label,sel) local(hov) (
+  hov=mouse_in(x,y,w,h);
+  setcol(sel?40:(hov?64:48),sel?151:(hov?64:48),sel?183:(hov?64:48));
+  gfx_rect(px(x),py(y),ps(w),ps(h));
+  setcol(sel?245:70,sel?245:165,sel?245:195);
+  font(8,1); textc(x,y+(h-11)/2,w,label);
+  setcol(35,35,35); gfx_rect(px(x),py(y+h-1),ps(w),ps(1));
+);
+
+function update_h() local(v) (
+  v=active_pmin+(mx-active_x)/active_w*(active_pmax-active_pmin);
+  v=floor(v+0.5); v=min(active_pmax,max(active_pmin,v));
+  pdata[active_pid]=v; queue_param(active_param);
+);
+function update_v() local(v) (
+  v=active_pmin+(active_y+active_h-my)/active_h*(active_pmax-active_pmin);
+  v=floor(v+0.5); v=min(active_pmax,max(active_pmin,v));
+  pdata[active_pid]=v; queue_param(active_param);
+);
+
+function hslider(x,y,w,pid,param,label,pmin,pmax) local(v,vw,tw,ty,frac) (
+  v=pdata[pid];
+  vw=34; tw=w-vw-4; ty=y+13;
+  strlen(label)>0 ? ( font(8,0); setcol(215,215,215); text(x,y,label); );
+  setcol(48,48,48); gfx_rect(px(x+w-vw),py(y),ps(vw),ps(22));
+  font(8,1); setcol(240,240,240); textc(x+w-vw,y+6,vw,sprintf(#num,"%d",v));
+  setcol(84,84,84); gfx_rect(px(x),py(ty+3),ps(tw),ps(7));
+  frac=(v-pmin)/(pmax-pmin); frac=min(1,max(0,frac));
+  setcol(40,151,183); gfx_rect(px(x),py(ty+3),ps(tw*frac),ps(7));
+  setcol(40,151,183); gfx_rect(px(x+tw*frac-3),py(ty-2),ps(6),ps(17));
+  hit(x,ty-3,tw,20) ? (
+    active_id=pid; active_kind=1; active_pid=pid; active_param=param;
+    active_x=x; active_y=ty; active_w=tw; active_pmin=pmin; active_pmax=pmax;
+    update_h();
+  );
+  active_id==pid && active_kind==1 ? update_h();
+  active_id==pid && active_kind==1 && mouse_release ? ( active_id=-1; touch_state(); );
+  mouse_in(x,ty-3,tw,20) && mouse_wheel_delta!=0 ? (
+    v=min(pmax,max(pmin,v+mouse_wheel_delta));
+    pdata[pid]=v; queue_param(param); mouse_wheel_delta=0; touch_state();
+  );
+);
+
+function vslider(x,y,w,h,pid,param,label,pmin,pmax) local(v,ty,th,frac) (
+  v=pdata[pid];
+  font(7,0); setcol(215,215,215); textc(x,y,w,label);
+  ty=y+14; th=h-34;
+  setcol(84,84,84); gfx_rect(px(x+w*0.5-3),py(ty),ps(7),ps(th));
+  frac=(v-pmin)/(pmax-pmin); frac=min(1,max(0,frac));
+  setcol(40,151,183); gfx_rect(px(x+w*0.5-3),py(ty+th*(1-frac)),ps(7),ps(th*frac));
+  setcol(40,151,183); gfx_rect(px(x+w*0.5-8),py(ty+th*(1-frac)-3),ps(17),ps(7));
+  setcol(48,48,48); gfx_rect(px(x+2),py(y+h-20),ps(w-4),ps(18));
+  font(8,1); setcol(240,240,240); textc(x+2,y+h-18,w-4,sprintf(#num,"%d",v));
+  hit(x+w*0.5-10,ty-3,20,th+6) ? (
+    active_id=pid; active_kind=2; active_pid=pid; active_param=param;
+    active_y=ty; active_h=th; active_pmin=pmin; active_pmax=pmax;
+    update_v();
+  );
+  active_id==pid && active_kind==2 ? update_v();
+  active_id==pid && active_kind==2 && mouse_release ? ( active_id=-1; touch_state(); );
+  mouse_in(x+w*0.5-10,ty-3,20,th+6) && mouse_wheel_delta!=0 ? (
+    v=min(pmax,max(pmin,v+mouse_wheel_delta));
+    pdata[pid]=v; queue_param(param); mouse_wheel_delta=0; touch_state();
+  );
+);
+
+function optrow(x,y,w,h,pid,param,base,n) local(bw,i,v) (
+  bw=(w-(n-1)*2)/n; v=pdata[pid];
+  i=0; loop(n,
+    button(x+i*(bw+2),y,bw,h,base+i,v==i);
+    hit(x+i*(bw+2),y,bw,h) ? ( pdata[pid]=i; queue_param(param); touch_state(); );
+    i+=1;
+  );
+);
+function optrow_w(x,y,w,h,pid,param,base,n,w0,w1,w2,w3) local(u,tw,bw,i,v,cx) (
+  u=w-(n-1)*2; tw=0;
+  i=0; loop(n, tw+= i==0?w0:i==1?w1:i==2?w2:w3; i+=1;);
+  v=pdata[pid]; cx=x;
+  i=0; loop(n,
+    bw=u*(i==0?w0:i==1?w1:i==2?w2:w3)/tw;
+    button(cx,y,bw,h,base+i,v==i);
+    hit(cx,y,bw,h) ? ( pdata[pid]=i; queue_param(param); touch_state(); );
+    cx+=bw+2;
+    i+=1;
+  );
+);
+function optrow_wl(x,y,w,h,pid,param,base,n,label,lw,w0,w1,w2,w3) (
+  font(8,0); setcol(215,215,215); text(x,y+(h-11)*0.5,label);
+  optrow_w(x+lw,y,w-lw,h,pid,param,base,n,w0,w1,w2,w3);
+);
+function optrow_l(x,y,w,h,pid,param,base,n,label,lw) (
+  font(8,0); setcol(215,215,215); text(x,y+(h-11)*0.5,label);
+  optrow(x+lw,y,w-lw,h,pid,param,base,n);
+);
+
+function dropdown(x,y,w,h,pid,param,base,n,label,lw) local(v,bx,bw,sel,i) (
+  v=pdata[pid]; bx=x; bw=w;
+  strlen(label)>0 ? (
+    bw=w-lw; bx=x+lw;
+    font(8,0); setcol(215,215,215); text(x,y+(h-11)*0.5,label);
+  );
+  setcol(48,48,48); gfx_rect(px(bx),py(y),ps(bw),ps(h));
+  setcol(70,165,195); gfx_rect(px(bx),py(y),ps(bw),ps(1));
+  font(8,0); setcol(230,230,230); text(bx+4,y+(h-11)*0.5,base+v);
+  setcol(150,200,215);
+  gfx_triangle(px(bx+bw-12),py(y+h*0.5-2),px(bx+bw-6),py(y+h*0.5-2),px(bx+bw-9),py(y+h*0.5+2));
+  hit(bx,y,bw,h) ? (
+    #menu="";
+    i=0; loop(n,
+      i==v ? ( #menu += "!"; );
+      strcat(#menu,base+i);
+      i<n-1 ? ( #menu += "|"; );
+      i+=1;
+    );
+    gfx_x=px(bx); gfx_y=py(y+h);
+    sel=gfx_showmenu(#menu);
+    sel>0 ? ( pdata[pid]=sel-1; queue_param(param); touch_state(); );
+    click_used=1; last_mouse_btn=mouse_btn;
+  );
+);
+
+function toggle(x,y,w,h,pid,param,label) local(v,bx) (
+  v=pdata[pid]; bx=x+w-44;
+  font(8,0); setcol(215,215,215); text(x,y+(h-11)*0.5,label);
+  button(bx,y,44,h,v?"ON":"OFF",v!=0);
+  hit(bx,y,44,h) ? ( pdata[pid]=v?0:1; queue_param(param); touch_state(); );
+);
+
+function hostval(i) ( i==1?slider1:i==2?slider2:i==3?slider3:slider4; );
+function sethost(i,v) (
+  i==1 ? ( slider1=v; sliderchange(slider1); ) :
+  i==2 ? ( slider2=v; sliderchange(slider2); ) :
+  i==3 ? ( slider3=v; sliderchange(slider3); ) :
+          ( slider4=v; sliderchange(slider4); );
+);
+function host_toggle(x,y,w,h,idx,label) local(v,bx) (
+  v=hostval(idx); bx=x+w-54;
+  font(8,0); setcol(215,215,215); text(x,y+(h-11)*0.5,label);
+  button(bx,y,54,h,v?"ON":"OFF",v!=0);
+  hit(bx,y,54,h) ? ( sethost(idx,v?0:1); touch_state(); );
+);
+function detune_slider(x,y,w) local(v,vw,tw,ty,frac) (
+  v=slider2; vw=34; tw=w-vw-4; ty=y+13;
+  setcol(48,48,48); gfx_rect(px(x+w-vw),py(y),ps(vw),ps(22));
+  font(8,1); setcol(240,240,240); textc(x+w-vw,y+6,vw,sprintf(#num,"%d",v));
+  setcol(84,84,84); gfx_rect(px(x),py(ty+3),ps(tw),ps(7));
+  frac=v/127; setcol(40,151,183); gfx_rect(px(x),py(ty+3),ps(tw*frac),ps(7));
+  setcol(40,151,183); gfx_rect(px(x+tw*frac-3),py(ty-2),ps(6),ps(17));
+  hit(x,ty-3,tw,20) ? (
+    active_id=9000; active_kind=3; active_x=x; active_y=ty; active_w=tw;
+    v=floor(127*(mx-x)/tw+0.5); slider2=min(127,max(0,v));
+    sliderchange(slider2); cc94_pending=1;
+  );
+  active_id==9000 && active_kind==3 ? (
+    v=floor(127*(mx-active_x)/active_w+0.5); slider2=min(127,max(0,v));
+    sliderchange(slider2); cc94_pending=1;
+  );
+  active_id==9000 && active_kind==3 && mouse_release ? ( active_id=-1; touch_state(); );
+  mouse_in(x,ty-3,tw,20) && mouse_wheel_delta!=0 ? (
+    slider2=min(127,max(0,slider2+mouse_wheel_delta)); sliderchange(slider2);
+    cc94_pending=1; mouse_wheel_delta=0; touch_state();
+  );
+);
+function velocity_slider(x,y,w) local(v,vw,tw,ty,frac) (
+  v=velocity; vw=34; tw=w-vw-4; ty=y+13;
+  setcol(48,48,48); gfx_rect(px(x+w-vw),py(y),ps(vw),ps(22));
+  font(8,1); setcol(240,240,240); textc(x+w-vw,y+6,vw,sprintf(#num,"%d",v));
+  setcol(84,84,84); gfx_rect(px(x),py(ty+3),ps(tw),ps(7));
+  frac=(v-1)/126; setcol(40,151,183); gfx_rect(px(x),py(ty+3),ps(tw*frac),ps(7));
+  setcol(40,151,183); gfx_rect(px(x+tw*frac-3),py(ty-2),ps(6),ps(17));
+  hit(x,ty-3,tw,20) ? (
+    active_id=9001; active_kind=4; active_x=x; active_y=ty; active_w=tw;
+    velocity=floor(1+126*(mx-x)/tw+0.5); velocity=min(127,max(1,velocity));
+  );
+  active_id==9001 && active_kind==4 ? (
+    velocity=floor(1+126*(mx-active_x)/active_w+0.5); velocity=min(127,max(1,velocity));
+  );
+  active_id==9001 && active_kind==4 && mouse_release ? ( active_id=-1; touch_state(); );
+  mouse_in(x,ty-3,tw,20) && mouse_wheel_delta!=0 ? (
+    velocity=min(127,max(1,velocity+mouse_wheel_delta)); mouse_wheel_delta=0; touch_state();
+  );
+);
+
+function push_event(t,a,b,c) local(p) (
+  p=(evt_tail+1)%64;
+  p!=evt_head ? (
+    evtbuf[evt_tail*4]=t;
+    evtbuf[evt_tail*4+1]=a;
+    evtbuf[evt_tail*4+2]=b;
+    evtbuf[evt_tail*4+3]=c;
+    evt_tail=p;
+  );
+);
+function release_all_notes() local(i) (
+  i=0; loop(15,
+    note_state[i] ? ( push_event(2,note_playing[i],0,0); note_state[i]=0; );
+    i+=1;
+  );
+  test_note_on ? ( push_event(2,64,0,0); test_note_on=0; );
+);
+
+function name_start() local(i) (
+  #editname="";
+  i=0; loop(8, str_setchar(#editname,strlen(#editname),pdata[i]); i+=1;);
+  while (strlen(#editname)>0 && str_getchar(#editname,-1)==32) (
+    strcpy_substr(#edittmp,#editname,0,strlen(#editname)-1);
+    strcpy(#editname,#edittmp);
+  );
+  release_all_notes();
+  name_edit=1;
+);
+function name_commit() local(i,c) (
+  i=0; loop(8,
+    c=i<strlen(#editname)?str_getchar(#editname,i):32;
+    pdata[i]=c; i+=1;
+  );
+  name_edit=0; touch_state(); set_status(13,0,0);
+);
+function name_backspace() (
+  strlen(#editname)>0 ? (
+    strcpy_substr(#edittmp,#editname,0,strlen(#editname)-1);
+    strcpy(#editname,#edittmp);
+  );
+);
+// WDL maps control characters 1..26 to the letters a..z in its pressed-key
+// state, so Return looks like "m" down, Backspace like "h", Ctrl+letter likewise.
+// Latch the affected note key until it is physically released.
+function latch_control_key(k) local(i,ch) (
+  k>=1 && k<=26 ? (
+    ch=k+96; i=0;
+    loop(15, keychar[i]==ch ? note_latch[i]=1; i+=1;);
+  );
+);
+function handle_key(k) (
+  name_edit ? (
+    k==13 ? name_commit() :
+    k==27 ? ( name_edit=0; ) :
+    (k==8 || k==127) ? name_backspace() :
+    (k>=32 && k<=126) ? ( strlen(#editname)<8 ? str_setchar(#editname,strlen(#editname),k); );
+  ) : (
+    k=='f1'?(octave=12;touch_state()):k=='f2'?(octave=24;touch_state()):
+    k=='f3'?(octave=36;touch_state()):k=='f4'?(octave=48;touch_state()):
+    k=='f5'?(octave=60;touch_state()):k=='f6'?(octave=72;touch_state()):
+    k=='f7'?(octave=84;touch_state()):k=='f8'?(octave=96;touch_state()):0;
+  );
+);
+function poll_keys() local(i,st,n) (
+  i=0; loop(15,
+    st=gfx_getchar(keychar[i])>0?1:0;
+    note_latch[i] ? (
+      st ? ( st=0; ) : ( note_latch[i]=0; );
+    );
+    st!=note_state[i] ? (
+      note_state[i]=st;
+      st ? (
+        n=octave+keynote[i]; note_playing[i]=n; push_event(1,n,velocity,0);
+      ) : (
+        push_event(2,note_playing[i],0,0);
+      );
+    );
+    i+=1;
+  );
+);
+
+function name_box(x,y,w,h) local(i,tw,th) (
+  setcol(40,40,40); gfx_rect(px(x),py(y),ps(w),ps(h));
+  setcol(70,165,195); gfx_rect(px(x),py(y),ps(w),ps(1));
+  name_edit ? (
+    font(10,1); setcol(245,245,245); text(x+6,y+6,#editname);
+    font(10,0); gfx_measurestr(#editname,tw,th); setcol(40,150,190);
+    gfx_rect(px(x+6+tw/sc),py(y+6),ps(1),ps(15));
+  ) : (
+    #namebuf="        ";
+    i=0; loop(8,str_setchar(#namebuf,i,pdata[i]);i+=1;);
+    font(10,1); setcol(245,245,245); text(x+6,y+6,#namebuf);
+  );
+  hit(x,y,w,h) ? ( name_edit?name_commit():name_start(); );
+);
+
+function update_status_text() (
+  status_code==0 ? ( #statustext="Ready"; ) :
+  status_code==1 ? ( #statustext="Waiting for Matrix-1000 dump..."; ) :
+  status_code==2 ? ( #statustext="Patch received from Matrix-1000"; ) :
+  status_code==3 ? ( #statustext="Checksum error in received patch"; ) :
+  status_code==4 ? ( #statustext="No dump received - check MIDI routing"; ) :
+  status_code==5 ? ( #statustext="Patch loaded from file"; ) :
+  status_code==6 ? ( #statustext="Could not load patch file"; ) :
+  status_code==7 ? ( #statustext="Patch saved"; ) :
+  status_code==8 ? ( #statustext="Save canceled or failed"; ) :
+  status_code==9 ? ( #statustext="File bridge is not running - see HELP"; ) :
+  status_code==10 ? ( #statustext="No valid Matrix-1000 patch found"; ) :
+  status_code==11 ? ( #statustext="Store command sent"; ) :
+  status_code==12 ? ( #statustext="Patch dumped to Matrix-1000"; ) :
+  status_code==13 ? ( #statustext="Patch name updated"; ) :
+  status_code==14 ? ( #statustext="Auto-send disabled"; ) :
+  status_code==15 ? ( #statustext="MIDI channel changed"; ) :
+  status_code==16 ? ( #statustext="Patch number changed"; ) :
+  status_code==17 ? ( #statustext="File bridge busy"; ) :
+  status_code==18 ? ( #statustext="Choose a .syx file..."; ) :
+  status_code==19 ? ( #statustext="Basic patch restored"; ) :
+  status_code==20 ? ( #statustext="Store cancelled"; ) :
+  status_code==21 ? ( #statustext="Load canceled"; ) :
+  status_code==22 ? ( #statustext="Choose a .syx file to save..."; ) :
+  status_code==23 ? ( #statustext="Save canceled"; ) :
+  status_code==24 ? ( sprintf(#statustext,"Patch loaded - %d undefined source code(s) preserved",status_a|0); ) :
+  ( #statustext="Ready"; );
+);
+function status_color() (
+  (status_code==3 || status_code==4 || status_code==6 || status_code==8 || status_code==9 || status_code==10 || status_code==17 || status_code==21 || status_code==23) ? (
+    setcol(235,110,90);
+  ) : (status_code==1 || status_code==18) ? (
+    setcol(90,170,230);
+  ) : (status_code==2 || status_code==5 || status_code==7 || status_code==11 || status_code==12 || status_code==13 || status_code==19) ? (
+    setcol(110,210,110);
+  ) : (
+    setcol(180,180,180);
+  );
+);
+
+function decode_patch(buf,off) local(i,v,src,dst,amt,bad) (
+  invalid_src_count=0;
+  i=0; loop(134,
+    v=buf[off+i*2]+buf[off+i*2+1]*16;
+    (i==19 || (i>=86 && i<=103) || (i>=105 && i<=132 && ((i-105)%3)==0)) ? (
+      v>127 ? v-=256;
+      i==19 ? ( v=min(31,max(-31,v)); ) : ( v=min(63,max(-63,v)); );
+    );
+    (i==49 || i==58 || i==67) ? ( v=min(7,max(0,v)); );
+    bad=0;
+    (i==40 || i==47 || i==76 || (i>=104 && i<=131 && ((i-104)%3)==0)) ? (
+      v>20 ? ( bad=1; v=min(31,max(0,v)); );
+    );
+    (i>=106 && i<=133 && ((i-106)%3)==0) ? ( v>32?v=0; );
+    bad ? invalid_src_count+=1;
+    i<8 ? ( v=min(126,max(32,v)); );
+    tmpdata[i]=v;
+    i+=1;
+  );
+);
+function apply_tmp() local(i) ( i=0; loop(134,pdata[i]=tmpdata[i];i+=1;); );
+
+function build_dump(buf,mode) local(i,v,j,chk) (
+  buf[0]=$xF0; buf[1]=$x10; buf[2]=$x06;
+  mode ? ( buf[3]=$x01; buf[4]=patch_nr&99; ) : ( buf[3]=$x0D; buf[4]=0; );
+  chk=0; j=5; i=0; loop(134,
+    v=pdata[i]; v<0?v+=256; v=v&255;
+    chk+=v;
+    buf[j]=v%16; buf[j+1]=(v/16)|0; j+=2; i+=1;
+  );
+  buf[j]=chk%128; j+=1; buf[j]=$xF7; j+=1;
+  dump_len=j;
+);
+function send_dump() ( build_dump(syxbuf,0); midisend_buf(0,syxbuf,dump_len); );
+function send_request() (
+  syxbuf[0]=$xF0; syxbuf[1]=$x10; syxbuf[2]=$x06;
+  syxbuf[3]=$x04; syxbuf[4]=$x04; syxbuf[5]=$x00; syxbuf[6]=$xF7;
+  midisend_buf(0,syxbuf,7);
+);
+function send_store(slot) local(pat,bank) (
+  slot<100?(bank=0;pat=slot):(bank=1;pat=slot-100);
+  syxbuf[0]=$xF0; syxbuf[1]=$x10; syxbuf[2]=$x06;
+  syxbuf[3]=$x0E; syxbuf[4]=pat; syxbuf[5]=bank; syxbuf[6]=$x7F; syxbuf[7]=$xF7;
+  midisend_buf(0,syxbuf,8);
+);
+function send_cc(cc,val) ( midisend(0,$xB0|((slider1|0)-1),cc,val); );
+function send_note(on,note,vel) (
+  on ? midisend(0,$x90|((slider1|0)-1),note,vel) : midisend(0,$x80|((slider1|0)-1),note,0);
+);
+function send_param(p) local(v,slot,src,amt,dst) (
+  syxbuf[0]=$xF0; syxbuf[1]=$x10; syxbuf[2]=$x06;
+  p<100 ? (
+    syxbuf[3]=$x06; syxbuf[4]=p;
+    v=pdata[param_pid[p]]; v<0?v+=128;
+    syxbuf[5]=v; syxbuf[6]=$xF7;
+    midisend_buf(0,syxbuf,7);
+  ) : (
+    slot=p-100;
+    src=pdata[104+slot*3]; amt=pdata[105+slot*3]; dst=pdata[106+slot*3];
+    amt<0?amt+=128;
+    syxbuf[3]=$x0B; syxbuf[4]=slot; syxbuf[5]=src; syxbuf[6]=amt; syxbuf[7]=dst;
+    syxbuf[8]=$xF7;
+    midisend_buf(0,syxbuf,9);
+  );
+);
+
+// returns 1 if a valid patch was decoded into tmpdata, -1 if a dump header
+// was found but the data is invalid, 0 if no dump header was found.
+function find_patch(buf,len) local(i,j,chk,ok,bad,nib) (
+  i=0; ok=0; bad=0;
+  while (i<=len-275 && !ok && !bad) (
+    buf[i]==$xF0 && buf[i+1]==$x10 && buf[i+2]==$x06 &&
+    (buf[i+3]==$x0D || (buf[i+3]==$x01 && buf[i+4]<=99)) && buf[i+274]==$xF7 ? (
+      chk=0; nib=1; j=0; loop(134,
+        (buf[i+5+j*2]>15 || buf[i+6+j*2]>15) ? nib=0;
+        chk+=buf[i+5+j*2]+buf[i+6+j*2]*16;
+        j+=1;
+      );
+      nib && chk%128==buf[i+273] ? (
+        buf[i+3]==$x01 ? ( patch_nr=buf[i+4]; patch_bank=0; );
+        decode_patch(buf,i+5);
+        ok=1;
+      ) : (
+        set_status(3,0,0);
+        bad=1;
+      );
+    ) : 0;
+    i+=1;
+  );
+  ok ? 1 : bad ? -1 : 0;
+);
+
+function parse_sysex(buf,len,from_file) local(r) (
+  r=find_patch(buf,len);
+  r==1 ? (
+    load_pending=1; load_from_file=from_file; set_status(5,0,0);
+  ) : r==0 ? (
+    set_status(10,0,0);
+  );
+);
+
+function request_load() (
+  gmem[3]!=0 ? set_status(17,0,0) : (
+    bridge_active ? (
+      bridge_seq=(bridge_seq+1)%100000;
+      gmem[4]=bridge_seq; gmem[5]=0; gmem[6]=0; gmem[3]=1;
+      bridge_cmd_time=time_precise();
+      set_status(18,0,0);
+    ) : set_status(9,0,0);
+  );
+);
+function request_save() local(i) (
+  gmem[3]!=0 ? set_status(17,0,0) : (
+    bridge_active ? (
+      build_dump(filebuf,1);
+      i=0; loop(275,gmem[8+i]=filebuf[i];i+=1;);
+      gmem[5]=275; gmem[6]=0;
+      bridge_seq=(bridge_seq+1)%100000; gmem[4]=bridge_seq; gmem[3]=3;
+      bridge_cmd_time=time_precise();
+      set_status(22,0,0);
+    ) : set_status(9,0,0);
+  );
+);
+function bridge_tick() local(i,len,hb) (
+  gmem[0]=$x4D313030;
+  gmem[1]=gmem[1]+1; // JSFX heartbeat counter
+  hb=gmem[2]|0;
+  hb!=bridge_lua_seen ? (
+    bridge_lua_seen=hb;
+    bridge_seen_time=time_precise();
+  );
+  bridge_active=hb>0 && time_precise()-bridge_seen_time<2.0?1:0;
+  gmem[3]==2 && gmem[7]==gmem[4] ? (
+    gmem[6]==2 ? (
+      set_status(21,0,0);
+    ) : gmem[6]==3 ? (
+      set_status(6,0,0);
+    ) : (
+      len=gmem[5]|0;
+      (len>=1 && len<=4096) ? (
+        i=0; loop(len,bridgebuf[i]=gmem[8+i];i+=1;);
+        bridge_len=len; bridge_ready=1;
+      ) : set_status(6,0,0);
+    );
+    gmem[3]=0; bridge_cmd_time=0;
+  );
+  gmem[3]==4 && gmem[7]==gmem[4] ? (
+    gmem[6]==1 ? set_status(7,0,0) : gmem[6]==2 ? set_status(23,0,0) : gmem[6]==3 ? set_status(8,0,0) : set_status(8,0,0);
+    gmem[3]=0; bridge_cmd_time=0;
+  );
+  gmem[3]!=0 && bridge_cmd_time>0 && time_precise()-bridge_cmd_time>120.0 ? (
+    gmem[3]=0; bridge_cmd_time=0; set_status(8,0,0);
+  );
+);
+function load_drop(fn) local(fh,n,got,i,v,sg,ex,pw,mt,bits,chk,j,off,tl,ok) (
+  fh=file_open(fn);
+  fh>=0 ? (
+    n=min(2048,file_avail(fh));
+    got=file_mem(fh,dropraw,n);
+    i=0;
+    loop(got,(
+      v=dropraw[i];
+      sg=0;
+      v<0 ? ( sg=$x80000000; v=-v; );
+      bits=0;
+      // JSFX file I/O reads 4-byte groups as float32 values. Reconstruct the
+      // original bytes; v===0 is exact (== has a small epsilon in EEL2).
+      v===0 ? (
+        bits=0;
+      ) : v < pow(2,-126) ? (
+        mt=floor(v*pow(2,149)+0.5);
+        bits=sg|mt;
+      ) : (
+        ex=floor(log(v)/log(2));
+        pw=pow(2,ex);
+        v<pw ? ex-=1;
+        v>=pw*2 ? ex+=1;
+        pw=pow(2,ex);
+        mt=floor((v/pw-1)*8388608+0.5);
+        bits=sg|((ex+127)<<23)|mt;
+      );
+      dropbuf[i*4]=bits&255;
+      dropbuf[i*4+1]=(bits>>8)&255;
+      dropbuf[i*4+2]=(bits>>16)&255;
+      dropbuf[i*4+3]=(bits>>24)&255;
+      i+=1;
+    ));
+    drop_len=got*4;
+    #drop_tail="";
+    file_string(fh,#drop_tail);
+    file_close(fh);
+    tl=min(3,strlen(#drop_tail));
+    j=0;
+    loop(tl,(
+      dropbuf[drop_len+j]=str_getchar(#drop_tail,j,'cu');
+      j+=1;
+    ));
+    drop_len+=tl;
+    // file_string() stops at a NUL. Keep at least the final nibble slot so
+    // the scan below can find a dump whose last payload byte was zero, and
+    // synthesize the checksum/terminator when the tail is unreadable.
+    drop_len<got*4+1 ? ( dropbuf[drop_len]=0; drop_len+=1; );
+
+    // Locate a Matrix-1000 dump header followed by 268 nibble bytes. Because
+    // the file checksum/terminator may not be readable, synthesize them for
+    // the normal parser after validating the payload nibbles.
+    off=-1; i=0;
+    while (i<=drop_len-273 && off<0) (
+      dropbuf[i]==$xF0 && dropbuf[i+1]==$x10 && dropbuf[i+2]==$x06 &&
+      (dropbuf[i+3]==$x0D || (dropbuf[i+3]==$x01 && dropbuf[i+4]<=99)) ? (
+        ok=1; j=0;
+        loop(134,(
+          (dropbuf[i+5+j*2]>15 || dropbuf[i+6+j*2]>15) ? ok=0;
+          j+=1;
+        ));
+        ok ? (
+          chk=0; j=0;
+          loop(134,chk+=dropbuf[i+5+j*2]+dropbuf[i+6+j*2]*16;j+=1;);
+          chk=chk%128;
+          (i+273<drop_len && dropbuf[i+273]!=chk) ? ok=0;
+          (i+274<drop_len && dropbuf[i+274]!=$xF7) ? ok=0;
+          ok ? (
+            dropbuf[i+273]=chk; dropbuf[i+274]=$xF7;
+            drop_len=i+275;
+            off=i;
+          );
+        );
+      );
+      i+=1;
+    );
+    off>=0 ? drop_ready=1 : set_status(6,0,0);
+  ) : set_status(6,0,0);
+);
+function confirm_yes() (
+  confirm_action==1 ? (
+    release_all_notes();
+    init_patch(); patch_nr=0; want_dump=1; set_status(19,0,0); touch_state();
+  ) : (
+    want_dump=1; want_store=1; want_store_slot=slider3|0;
+    patch_nr=(slider3|0)%100; patch_bank=(slider3|0)>=100?1:0;
+    touch_state();
+  );
+  confirm_action=0;
+);
+
+@slider
+slider2!=last_detune ? ( last_detune=slider2; cc94_pending=1; );
+slider1=min(16,max(1,slider1|0));
+slider2=min(127,max(0,slider2|0));
+slider3=min(199,max(0,slider3|0));
+slider4=slider4>=0.5?1:0;
+
+@serialize
+file_avail(0)<0 ? (
+  ser_magic=$x4D310000; ser_version=2;
+  file_var(0,ser_magic); file_var(0,ser_version);
+  file_mem(0,100000,134);
+  file_var(0,patch_nr); file_var(0,patch_bank); file_var(0,ui_tab);
+  file_var(0,octave); file_var(0,velocity);
+) : (
+  ser_magic=0; ser_version=0;
+  file_var(0,ser_magic); file_var(0,ser_version);
+  file_mem(0,100000,134);
+  file_var(0,patch_nr); file_var(0,patch_bank); file_var(0,ui_tab);
+  file_var(0,octave); file_var(0,velocity);
+  ser_magic==$x4D310000 && ser_version==2 ? (
+    ser_loaded=1; autodump_pending=1;
+  ) : (
+    ser_loaded=0; need_default=1;
+    patch_nr=0; patch_bank=0; ui_tab=0; octave=60; velocity=120;
+  );
+);
+
+@block
+// sanitize values that may have come from an older or damaged state
+ui_tab=min(2,max(0,ui_tab|0));
+octave=min(108,max(0,octave|0));
+velocity=min(127,max(1,velocity|0));
+patch_nr=min(99,max(0,patch_nr|0));
+patch_bank=min(1,max(0,patch_bank|0));
+
+rlen=0;
+while ((rlen=midirecv_buf(0,rcvbuf,4096))>0) (
+  fp=find_patch(rcvbuf,rlen);
+  fp==1 ? (
+    apply_tmp();
+    read_waiting=0;
+    invalid_src_count>0 ? set_status(24,invalid_src_count,0) : set_status(2,0,0);
+  ) : fp==0 ? (
+    midisend_buf(0,rcvbuf,rlen);
+  );
+);
+
+// data delivered asynchronously by the Lua file bridge or by drag-and-drop
+bridge_ready ? (
+  bridge_ready=0;
+  parse_sysex(bridgebuf,bridge_len,1);
+);
+drop_ready ? (
+  drop_ready=0;
+  parse_sysex(dropbuf,drop_len,1);
+);
+
+need_default ? ( need_default=0; init_patch(); patch_nr=0; );
+load_pending ? (
+  load_pending=0;
+  apply_tmp();
+  invalid_src_count>0 ? set_status(24,invalid_src_count,0) : set_status(5,0,0);
+  want_dump=1;
+);
+autodump_pending ? (
+  autodump_pending=0;
+  slider4>=0.5 ? ( want_dump=1; cc94_pending=1; ) : set_status(14,0,0);
+);
+cc94_pending ? ( send_cc(94,slider2|0); cc94_pending=0; );
+
+panic ? (
+  send_cc(123,0);
+  release_all_notes();
+  panic=0;
+);
+
+// queued notes and CC (these can be sent immediately)
+while (evt_head!=evt_tail) (
+  t=evtbuf[evt_head*4]; a=evtbuf[evt_head*4+1]; b=evtbuf[evt_head*4+2];
+  evt_head=(evt_head+1)%64;
+  t==1 ? send_note(1,a,b) : t==2 ? send_note(0,a,0) : t==3 ? send_cc(a,b) : 0;
+);
+
+// release held notes if the UI stopped refreshing (window closed)
+gfx_heartbeat>0 && time_precise()-gfx_heartbeat>3.0 ? (
+  release_all_notes();
+  gfx_heartbeat=0;
+);
+
+// sysex scheduler: one message per 20 ms, full dumps have priority
+now=time_precise();
+now-last_syx>=0.02 ? (
+  want_dump ? (
+    send_dump(); want_dump=0; last_syx=time_precise(); set_status(12,0,0);
+    memset(dirty,0,110);
+  ) : want_request ? (
+    send_request(); want_request=0; last_syx=time_precise();
+    read_waiting=1; read_start=last_syx; set_status(1,0,0);
+  ) : want_store ? (
+    send_store(want_store_slot); want_store=0; last_syx=time_precise(); set_status(11,0,0);
+  ) : (
+    found=-1; i=0;
+    while (i<110 && found<0) (
+      p=(dirty_scan+i)%110;
+      dirty[p] && (param_pid[p]>=0 || p>=100) ? ( found=p; );
+      i+=1;
+    );
+    found>=0 ? (
+      send_param(found);
+      dirty[found]=0; dirty_scan=(found+1)%110; last_syx=time_precise();
+    );
+  );
+);
+
+read_waiting && time_precise()-read_start>2.0 ? ( read_waiting=0; set_status(4,0,0); );
+
+@gfx 1260 900
+// drain keyboard events
+while ((key=gfx_getchar())>0) ( latch_control_key(key); handle_key(key); );
+ui_flags=gfx_getchar(65536);
+ui_focus=ui_flags&2;
+ui_visible=ui_flags&4;
+gfx_heartbeat=time_precise();
+
+sc=min(gfx_w/1260,gfx_h/900);
+ox=(gfx_w-1260*sc)*0.5;
+oy=(gfx_h-900*sc)*0.5;
+mx=(mouse_x-ox)/sc;
+my=(mouse_y-oy)/sc;
+mouse_btn=mouse_cap&1;
+mouse_click=mouse_btn && !last_mouse_btn;
+mouse_release=!mouse_btn && last_mouse_btn;
+mouse_wheel_delta=mouse_wheel/120;
+mouse_wheel=0;
+click_used=0;
+
+// mouse held on the test-note button is released on any tab
+!mouse_btn && test_note_on ? ( push_event(2,64,0,0); test_note_on=0; );
+// QWERTY notes only while the plug-in window has keyboard focus
+ui_focus && !name_edit && !confirm_action ? poll_keys() : release_all_notes();
+
+// clicking outside the name field commits the name
+name_edit && mouse_click && !mouse_in(528,16,220,28) ? ( name_commit(); click_used=1; );
+
+bridge_tick();
+
+gfx_getdropfile(0,#dropfile) ? (
+  gfx_getdropfile(-1);
+  load_drop(#dropfile);
+) : 0;
+
+setcol(35,35,35); gfx_rect(px(0),py(0),ps(1260),ps(900));
+setcol(44,44,44); gfx_rect(px(0),py(58),ps(1260),ps(796));
+
+confirm_action ? (
+  // modal confirmation overlay
+  setcol(20,20,20); gfx_rect(px(0),py(0),ps(1260),ps(900));
+  panel(390,350,480,170,confirm_action==1?"NEW BASIC PATCH":"STORE PATCH",64,115,128);
+  font(10,1); setcol(245,245,245);
+  confirm_action==1 ? (
+    text(414,400,"Reset the editor to the default basic patch?");
+  ) : (
+    sprintf(#num,"Overwrite user patch %s %02d on the Matrix-1000?",(slider3|0)<100?"A":"B",(slider3|0)%100);
+    text(414,400,#num);
+    font(8,0); setcol(190,190,190); text(414,420,"The patch is dumped first, then stored.");
+  );
+  button(480,460,130,32,"YES",0); hit(480,460,130,32) ? ( confirm_yes(); );
+  button(650,460,130,32,"CANCEL",0); hit(650,460,130,32) ? ( confirm_action=0; set_status(20,0,0); );
+) : (
+  // normal UI
+setcol(35,35,35); gfx_rect(px(0),py(0),ps(1260),ps(58));
+font(16,1); setcol(240,240,240); text(12,8,"M1000 MANAGER 0.9");
+font(8,0); setcol(70,165,195); text(14,30,"OBERHEIM MATRIX-1000 EDITOR  /  JSFX PORT");
+button(260,16,80,28,"PATCH",ui_tab==0);
+hit(260,16,80,28) ? ( ui_tab=0; release_all_notes(); );
+button(344,16,80,28,"MATRIX",ui_tab==1);
+hit(344,16,80,28) ? ( ui_tab=1; release_all_notes(); );
+button(428,16,80,28,"SETUP",ui_tab==2);
+hit(428,16,80,28) ? ( ui_tab=2; release_all_notes(); );
+font(7,0); setcol(175,175,175); text(528,2,"PATCH NAME");
+name_box(528,16,220,28);
+font(8,0); setcol(200,200,200); sprintf(#num,"CH %d",slider1|0); text(760,22,#num);
+button(860,16,70,28,"DUMP",0); hit(860,16,70,28) ? ( want_dump=1; );
+button(934,16,70,28,"READ",0); hit(934,16,70,28) ? ( want_request=1; );
+button(1008,16,80,28,"STORE",0); hit(1008,16,80,28) ? ( confirm_action=2; );
+font(7,0); setcol(175,175,175); text(1100,4,"BRIDGE");
+bridge_active ? ( setcol(70,190,90); ) : ( setcol(190,90,70); ); gfx_rect(px(1136),py(24),ps(10),ps(10));
+font(7,0); setcol(200,200,200); text(1152,22,bridge_active?"ON":"OFF");
+  ui_tab==0 ? (
+panel(8,64,244,300,"OSCILLATOR (DCO) 1",255,162,0);
+optrow(16,88,228,22,13,6,80,4);
+toggle(16,114,228,22,22,9,"Key Click:");
+hslider(16,140,228,10,5,"Wave Shape (0=saw - 63=tri)",0,63);
+hslider(16,172,228,11,3,"Pulse Width (31=square)",0,63);
+hslider(16,204,228,87,4,"LFO 2 -> Pulse Width",-63,63);
+hslider(16,236,228,9,0,"Frequency",0,63);
+hslider(16,268,228,86,1,"LFO 1 -> Frequency",-63,63);
+optrow(16,300,228,22,12,7,100,4);
+toggle(16,326,228,22,21,8,"Portamento:");
+panel(8,368,244,290,"LFO 1",227,97,50);
+dropdown(16,392,228,22,38,82,180,7,"",0);
+toggle(16,418,228,22,37,87,"Lag:");
+dropdown(16,444,228,22,40,88,200,21,"Sample src:",74);
+hslider(16,470,228,35,80,"Speed",0,63);
+hslider(16,502,228,102,81,"AT -> Speed",-63,63);
+hslider(16,534,228,41,84,"Amplitude",0,63);
+hslider(16,566,228,97,85,"Ramp 1 -> Amplitude",-63,63);
+hslider(16,598,228,39,83,"Retrigger Point",0,63);
+optrow(16,630,228,22,36,86,190,4);
+panel(8,662,244,90,"RAMP GENERATOR 1",11,106,153);
+hslider(16,686,228,82,40,"Rate",0,63);
+optrow_wl(16,718,228,22,83,41,130,4,"Trigger:",58,7,6,9,9);
+panel(256,64,244,290,"OSCILLATOR (DCO) 2",255,162,0);
+optrow(264,88,228,22,18,16,90,5);
+toggle(264,114,228,22,24,19,"Key Click:");
+hslider(264,140,228,15,15,"Wave Shape (0=saw - 63=tri)",0,63);
+hslider(264,172,228,16,13,"Pulse Width (31=square)",0,63);
+hslider(264,204,228,89,14,"LFO 2 -> Pulse Width",-63,63);
+hslider(264,236,228,14,10,"Frequency",0,63);
+hslider(264,268,228,88,11,"LFO 1 -> Frequency",-63,63);
+optrow(264,300,228,22,17,17,100,4);
+optrow(264,326,228,22,23,18,110,3);
+panel(256,358,244,90,"BALANCE",64,115,128);
+optrow_l(264,382,228,22,25,2,120,4,"DCO Sync:",74);
+hslider(264,412,110,19,12,"Detune 2<->1",-31,31);
+hslider(382,412,110,20,20,"DCO Mix",0,63);
+panel(256,452,244,300,"LFO 2",227,97,50);
+dropdown(264,476,228,22,45,92,180,7,"",0);
+toggle(264,502,228,22,44,97,"Lag:");
+dropdown(264,528,228,22,47,98,200,21,"Sample src:",74);
+hslider(264,554,228,42,90,"Speed",0,63);
+hslider(264,586,228,103,91,"Keyboard -> Speed",-63,63);
+hslider(264,618,228,48,94,"Amplitude",0,63);
+hslider(264,650,228,98,95,"Ramp 2 -> Amplitude",-63,63);
+hslider(264,682,228,46,93,"Retrigger Point",0,63);
+optrow(264,714,228,22,43,96,190,4);
+panel(256,756,244,92,"RAMP GENERATOR 2",11,106,153);
+hslider(264,780,228,84,42,"Rate",0,63);
+optrow_wl(264,812,228,22,85,43,130,4,"Trigger:",58,7,6,9,9);
+panel(504,64,244,300,"ENVELOPE 1",75,154,51);
+optrow(512,88,228,22,57,58,160,4);
+vslider(512.0,114,44.0,120,50,50,"Del",0,63);
+vslider(556.0,114,44.0,120,51,51,"Att",0,63);
+vslider(600.0,114,44.0,120,52,52,"Dec",0,63);
+vslider(644.0,114,44.0,120,53,53,"Sus",0,63);
+vslider(688.0,114,44.0,120,54,54,"Rel",0,63);
+hslider(512,240,228,55,55,"Amplitude",0,63);
+hslider(512,272,228,94,56,"Velocity -> Amplitude",-63,63);
+dropdown(512,304,228,22,49,57,70,8,"Trigger Mode:",78);
+optrow_l(512,330,228,22,56,59,170,3,"LFO 1 Trigger:",88);
+panel(504,368,244,250,"24dB LP FILTER (VCF)",232,57,57);
+hslider(512,392,228,26,21,"Cutoff Freq",0,127);
+hslider(512,424,228,27,24,"Resonance",0,63);
+hslider(512,456,228,90,22,"ENV 1 -> Cutoff Freq",-63,63);
+hslider(512,488,228,91,23,"AT -> Cutoff Freq",-63,63);
+optrow_l(512,520,228,22,28,25,100,4,"Freq mod by:",84);
+optrow(512,546,228,22,29,26,110,3);
+panel(504,622,244,226,"FM",232,57,57);
+hslider(512,646,228,30,30,"VCF FM Amount",0,63);
+hslider(512,678,228,100,31,"ENV 3 -> FM Amount",-63,63);
+hslider(512,710,228,101,32,"AT -> FM Amount",-63,63);
+font(8,0); setcol(180,180,180); text(512, 756, "FM uses Env 3 and aftertouch.");
+panel(752,64,244,300,"ENVELOPE 2",75,154,51);
+optrow(760,88,228,22,66,68,160,4);
+vslider(760.0,114,44.0,120,59,60,"Del",0,63);
+vslider(804.0,114,44.0,120,60,61,"Att",0,63);
+vslider(848.0,114,44.0,120,61,62,"Dec",0,63);
+vslider(892.0,114,44.0,120,62,63,"Sus",0,63);
+vslider(936.0,114,44.0,120,63,64,"Rel",0,63);
+hslider(760,240,228,64,65,"Amplitude",0,63);
+hslider(760,272,228,95,66,"Velocity -> Amplitude",-63,63);
+dropdown(760,304,228,22,58,67,70,8,"Trigger Mode:",78);
+optrow_l(760,330,228,22,65,69,170,3,"LFO 1 Trigger:",88);
+panel(752,368,244,180,"TWO-STAGE AMPLIFIER",175,114,0);
+hslider(760,392,228,31,27,"VCA 1 Level",0,63);
+hslider(760,424,228,92,28,"Velocity -> VCA 1",-63,63);
+hslider(760,456,228,93,29,"ENV 2 -> VCA 2",-63,63);
+panel(752,552,244,296,"PORTAMENTO",58,70,78);
+hslider(760,576,228,32,44,"Rate",0,63);
+hslider(760,608,228,99,45,"Velocity -> Rate",-63,63);
+optrow_l(760,640,228,22,33,46,140,3,"Mode:",58);
+toggle(760,666,228,22,34,47,"Legato Portamento:");
+font(8,0); setcol(180,180,180); text(760, 704, "Portamento follows the DCO 2 mode");
+font(8,0); setcol(180,180,180); text(760, 720, "when DCO 2 is set to kb.track.");
+panel(1000,64,244,300,"ENVELOPE 3",75,154,51);
+optrow(1008,88,228,22,75,78,160,4);
+vslider(1008.0,114,44.0,120,68,70,"Del",0,63);
+vslider(1052.0,114,44.0,120,69,71,"Att",0,63);
+vslider(1096.0,114,44.0,120,70,72,"Dec",0,63);
+vslider(1140.0,114,44.0,120,71,73,"Sus",0,63);
+vslider(1184.0,114,44.0,120,72,74,"Rel",0,63);
+hslider(1008,240,228,73,75,"Amplitude",0,63);
+hslider(1008,272,228,96,76,"Velocity -> Amplitude",-63,63);
+dropdown(1008,304,228,22,67,77,70,8,"Trigger Mode:",78);
+optrow_l(1008,330,228,22,74,79,170,3,"LFO 1 Trigger:",88);
+panel(1000,368,244,300,"TRACKING GENERATOR",11,106,153);
+dropdown(1008,392,228,22,76,33,200,21,"Source:",54);
+vslider(1008.0,418,44.0,130,77,34,"TP 1",0,63);
+vslider(1052.0,418,44.0,130,78,35,"TP 2",0,63);
+vslider(1096.0,418,44.0,130,79,36,"TP 3",0,63);
+vslider(1140.0,418,44.0,130,80,37,"TP 4",0,63);
+vslider(1184.0,418,44.0,130,81,38,"TP 5",0,63);
+font(7,0); setcol(175,175,175); text(1008, 556, "Breakpoints at 00 / 15 / 31 / 47 / 63");
+panel(1000,672,244,176,"KEYBOARD MODE",58,70,78);
+optrow(1008,696,228,24,8,48,150,4);
+font(8,0); setcol(180,180,180); text(1008, 732, "reassign: last note wins");
+font(8,0); setcol(180,180,180); text(1008, 748, "rotate: oldest note is stolen");
+font(8,0); setcol(180,180,180); text(1008, 764, "unison: all voices stacked");
+  ) : ui_tab==1 ? (
+panel(16, 76, 1228, 704, "MODULATION MATRIX", 64, 115, 128);
+font(8,1); setcol(245,245,245);
+text(40, 106, "#"); text(88, 106, "SOURCE"); text(520, 106, "AMOUNT"); text(930, 106, "DESTINATION");
+font(8,0); setcol(180,180,180);
+text(24, 806, "Amount is -63..+63.  Source and destination names follow the Matrix-1000.");
+setcol(60,60,60); gfx_rect(px(24),py(128),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",1); text(36,148,#num);
+dropdown(64,144,420,26,104,100,200,21,"",0);
+hslider(492,140,420,105,100,"",-63,63);
+dropdown(920,144,300,26,106,100,30,33,"",0);
+setcol(52,52,52); gfx_rect(px(24),py(196),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",2); text(36,216,#num);
+dropdown(64,212,420,26,107,101,200,21,"",0);
+hslider(492,208,420,108,101,"",-63,63);
+dropdown(920,212,300,26,109,101,30,33,"",0);
+setcol(60,60,60); gfx_rect(px(24),py(264),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",3); text(36,284,#num);
+dropdown(64,280,420,26,110,102,200,21,"",0);
+hslider(492,276,420,111,102,"",-63,63);
+dropdown(920,280,300,26,112,102,30,33,"",0);
+setcol(52,52,52); gfx_rect(px(24),py(332),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",4); text(36,352,#num);
+dropdown(64,348,420,26,113,103,200,21,"",0);
+hslider(492,344,420,114,103,"",-63,63);
+dropdown(920,348,300,26,115,103,30,33,"",0);
+setcol(60,60,60); gfx_rect(px(24),py(400),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",5); text(36,420,#num);
+dropdown(64,416,420,26,116,104,200,21,"",0);
+hslider(492,412,420,117,104,"",-63,63);
+dropdown(920,416,300,26,118,104,30,33,"",0);
+setcol(52,52,52); gfx_rect(px(24),py(468),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",6); text(36,488,#num);
+dropdown(64,484,420,26,119,105,200,21,"",0);
+hslider(492,480,420,120,105,"",-63,63);
+dropdown(920,484,300,26,121,105,30,33,"",0);
+setcol(60,60,60); gfx_rect(px(24),py(536),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",7); text(36,556,#num);
+dropdown(64,552,420,26,122,106,200,21,"",0);
+hslider(492,548,420,123,106,"",-63,63);
+dropdown(920,552,300,26,124,106,30,33,"",0);
+setcol(52,52,52); gfx_rect(px(24),py(604),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",8); text(36,624,#num);
+dropdown(64,620,420,26,125,107,200,21,"",0);
+hslider(492,616,420,126,107,"",-63,63);
+dropdown(920,620,300,26,127,107,30,33,"",0);
+setcol(60,60,60); gfx_rect(px(24),py(672),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",9); text(36,692,#num);
+dropdown(64,688,420,26,128,108,200,21,"",0);
+hslider(492,684,420,129,108,"",-63,63);
+dropdown(920,688,300,26,130,108,30,33,"",0);
+setcol(52,52,52); gfx_rect(px(24),py(740),ps(1212),ps(62));
+font(9,1); setcol(230,230,230); sprintf(#num,"%d)",10); text(36,760,#num);
+dropdown(64,756,420,26,131,109,200,21,"",0);
+hslider(492,752,420,132,109,"",-63,63);
+dropdown(920,756,300,26,133,109,30,33,"",0);
+  ) : (
+panel(24,76,400,400,"MIDI & PATCH",64,115,128);
+font(9,0); setcol(215,215,215); text(40, 108, "MIDI Channel");
+button(300, 104, 28, 24, "-", 0); hit(300,104,28,24) ? ( slider1=max(1,slider1-1); sliderchange(slider1); touch_state(); );
+button(372, 104, 28, 24, "+", 0); hit(372,104,28,24) ? ( slider1=min(16,slider1+1); sliderchange(slider1); touch_state(); );
+font(11,1); setcol(240,240,240); sprintf(#num,"%d",slider1|0); textc(330,103,42,#num);
+font(8,0); setcol(180,180,180); text(40, 132, "SysEx is device-addressed; notes and CC use this channel.");
+font(9,0); setcol(215,215,215); text(40, 156, "Unison Detune (CC94)");
+detune_slider(40, 172, 368);
+host_toggle(40, 218, 368, 26, 4, "Auto-send patch on state load");
+font(8,0); setcol(180,180,180); text(40, 250, "Sends a full edit-buffer dump when a preset/project state loads.");
+button(40, 280, 112, 30, "DUMP TO", 0); hit(40,280,112,30) ? ( want_dump=1; );
+button(160, 280, 112, 30, "READ FROM", 0); hit(160,280,112,30) ? ( want_request=1; );
+button(280, 280, 128, 30, "STORE AT", 0); hit(280,280,128,30) ? ( confirm_action=2; );
+font(9,0); setcol(215,215,215); text(40, 328, "Store Slot");
+button(300, 324, 28, 24, "-", 0); hit(300,324,28,24) ? ( slider3=max(0,slider3-1); sliderchange(slider3); touch_state(); );
+button(372, 324, 28, 24, "+", 0); hit(372,324,28,24) ? ( slider3=min(199,slider3+1); sliderchange(slider3); touch_state(); );
+font(10,1); setcol(240,240,240); sprintf(#num,"%s %02d",(slider3|0)<100?"A":"B",(slider3|0)%100); textc(330,323,42,#num);
+font(9,0); setcol(215,215,215); text(40, 362, "Patch Number");
+button(300, 358, 28, 24, "-", 0); hit(300,358,28,24) ? ( patch_nr=(patch_nr+99)%100; touch_state(); );
+button(372, 358, 28, 24, "+", 0); hit(372,358,28,24) ? ( patch_nr=(patch_nr+1)%100; touch_state(); );
+font(10,1); setcol(240,240,240); sprintf(#num,"%02d",patch_nr|0); textc(330,357,42,#num);
+font(8,0); setcol(180,180,180); text(40, 396, "Patch number is stored in the .syx header when saving.");
+panel(444,76,400,400,"PATCH FILE (.SYX)",64,115,128);
+font(9,0); setcol(215,215,215); text(460, 108, "File bridge");
+bridge_active ? ( setcol(70,190,90); gfx_rect(px(460),py(126),ps(10),ps(10)); text(478,126,"Lua bridge active"); ) : ( setcol(190,90,70); gfx_rect(px(460),py(126),ps(10),ps(10)); text(478,126,"Lua bridge inactive"); );
+font(8,0); setcol(180,180,180); text(460, 146, "Run M1000_Manager_FileIO.lua once from the Actions window.");
+button(460, 168, 368, 30, "LOAD .SYX...", 0); hit(460,168,368,30) ? ( request_load(); );
+button(460, 204, 368, 30, "SAVE .SYX...", 0); hit(460,204,368,30) ? ( request_save(); );
+font(8,0); setcol(180,180,180); text(460, 246, "Without the bridge, drag a .syx file onto the window to load.");
+button(460, 272, 368, 30, "NEW BASIC PATCH", 0); hit(460,272,368,30) ? ( confirm_action=1; );
+font(8,0); setcol(180,180,180); text(460, 316, "Single-patch .syx format: 275 bytes");
+text(460, 332, "F0 10 06 01 pp <268 nibbles> sum F7");
+text(460, 348, "Load also accepts an edit-buffer dump (0D 00).");
+font(8,0); setcol(180,180,180); text(460, 376, "Loading a file sends the patch to the synth automatically.");
+text(460, 392, "Saving uses the patch name for the default filename.");
+panel(864,76,372,400,"PERFORMANCE",64,115,128);
+font(9,0); setcol(215,215,215); text(880, 108, "Test Note (hold)");
+button(880, 124, 340, 34, "PLAY E4", 0);
+mouse_btn && mouse_in(880,124,340,34) && !test_note_on ? ( test_note_on=1; push_event(1,64,127,0); );
+font(9,0); setcol(215,215,215); text(880, 172, "Velocity");
+velocity_slider(880, 188, 340);
+font(9,0); setcol(215,215,215); text(880, 228, "Octave Base");
+button(1090, 224, 28, 24, "-", 0); hit(1090,224,28,24) ? ( octave=max(0,octave-12); touch_state(); );
+button(1162, 224, 28, 24, "+", 0); hit(1162,224,28,24) ? ( octave=min(108,octave+12); touch_state(); );
+font(10,1); setcol(240,240,240); sprintf(#num,"%d",octave|0); textc(1120,223,40,#num);
+font(8,0); setcol(180,180,180); text(880, 258, "Keys: z w y s x d c v g b h n j m ,");
+text(880, 274, "F1-F8 select the octave (F5 = C4).");
+button(880, 296, 160, 30, "ALL NOTES OFF", 0); hit(880,296,160,30) ? ( panic=1; );
+font(8,0); setcol(180,180,180); text(880, 338, "The plug-in sends notes/CC on the selected MIDI channel.");
+text(880, 354, "Hold the window focus for QWERTY notes.");
+text(880, 376, "Notes are released automatically if the UI closes.");
+panel(24,492,1212,356,"HELP / ABOUT",58,70,78);
+font(10,1); setcol(240,240,240); text(40,522,"REAPER routing");
+font(8,0); setcol(190,190,190); text(40,542,"Place this JSFX on a track. Set the track input to your MIDI keyboard and the Matrix-1000 MIDI output; route the track MIDI output to the Matrix-1000 MIDI input.");
+font(8,0); setcol(190,190,190); text(40,558,"Arm the track and enable input monitoring. JSFX processes @block only while the track is processing; without monitoring, dumps and notes are not sent.");
+font(10,1); setcol(240,240,240); text(40,580,"SysEx and patch storage");
+font(8,0); setcol(190,190,190); text(40,600,"Real-time parameter changes, edit-buffer dump/read, user-memory store and single-patch .syx files are supported. Patch state is stored in the REAPER FX preset/project state.");
+font(8,0); setcol(190,190,190); text(40,616,"Auto-send sends the full edit-buffer dump when a preset or project state is loaded; disable it in the MIDI & PATCH panel if you prefer manual dumps.");
+font(10,1); setcol(240,240,240); text(40,638,"File bridge");
+font(8,0); setcol(190,190,190); text(40,658,"Drag-and-drop .syx loading works without any helper. Native open/save dialogs require running M1000_Manager_FileIO.lua once from the Actions window (or adding it to __startup.lua).");
+font(8,0); setcol(190,190,190); text(40,680,"Original M1000 Manager by LinuxTECH.NET, Copyright (C) 2014-2025. Oberheim is a registered trademark of Marion Systems, LLC.");
+font(8,0); setcol(190,190,190); text(40,696,"This JSFX port is independent and is not affiliated with Oberheim or LinuxTECH.NET.");
+  );
+setcol(35,35,35); gfx_rect(px(0),py(854),ps(1260),ps(46));
+font(9,1); status_color();
+update_status_text(); text(12,866,#statustext);
+font(7,0); setcol(170,170,170);
+sprintf(#num,"STORE %s %02d   |   AUTO %s   |   F1-F8 OCTAVE   |   QWERTY z..m",(slider3|0)<100?"A":"B",(slider3|0)%100,slider4>=0.5?"ON":"OFF");
+text(12,886,#num);
+text(960,886,"JSFX port v1.0");
+);
+
+// save tab/widget state before leaving @gfx
+dirty_pending && time_precise()-dirty_mark_time>0.2 ? (
+  dirty_pending=0;
+  slider5+=1; slider5>=1000000 ? ( slider5=0; );
+  sliderchange(slider5);
+  sliderchange(-1);
+);
+
+last_mouse_btn=mouse_btn;
